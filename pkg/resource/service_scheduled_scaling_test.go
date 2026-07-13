@@ -502,3 +502,66 @@ func TestRoundTrip_NoServerNormalization(t *testing.T) {
 		t.Errorf("weekdays = %v; want [1 2 3]", got)
 	}
 }
+
+// TestRoundTrip_NonIdleEntryServerOmitsIdleFields reproduces the reported
+// "Provider produced inconsistent result after apply ... does not correlate
+// with any element in actual" failure for a non-idle entry.
+//
+// A non-idle entry (idle_scaling = false) is the common case. On create the
+// server persists it but omits the idle fields from its response — exactly what
+// the ClickHouse Cloud API does. applyScheduleToState maps a nil idle_scaling
+// to a NULL value, so the entry that lands in state has idle_scaling = null
+// rather than the false the user planned. During a real apply, Terraform's
+// consistency check cannot correlate the planned set element (idle_scaling =
+// false) with the applied one (idle_scaling = null) and aborts the apply.
+//
+// This test asserts the desired round-trip (idle_scaling comes back as an
+// explicit false). It FAILS on the current provider, demonstrating the bug.
+func TestRoundTrip_NonIdleEntryServerOmitsIdleFields(t *testing.T) {
+	ctx := context.Background()
+
+	// Server echoes a memory-based, non-idle entry but omits the idle fields,
+	// as the ClickHouse Cloud API does for entries with idle scaling disabled.
+	serverResponse := &api.AutoScalingSchedule{
+		Entries: []api.AutoScalingScheduleEntry{
+			{
+				Name:               "Business Hours",
+				Weekdays:           []int{0, 1, 2, 3, 4, 5, 6},
+				StartHourUtc:       5,
+				EndHourUtc:         19,
+				MinReplicaMemoryGb: intPtr(236),
+				MaxReplicaMemoryGb: intPtr(236),
+				MinReplicas:        intPtr(10),
+				MaxReplicas:        intPtr(10),
+				IdleScaling:        nil, // server omits for non-idle entries
+				IdleTimeoutMinutes: nil,
+			},
+		},
+	}
+
+	state := &models.ServiceScheduledScalingResourceModel{}
+	if d := applyScheduleToState(serverResponse, state); d.HasError() {
+		t.Fatalf("applyScheduleToState: %v", d)
+	}
+
+	var entries []models.ScheduledScalingEntryModel
+	if d := state.Entries.ElementsAs(ctx, &entries, false); d.HasError() {
+		t.Fatalf("ElementsAs: %v", d)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("len = %d; want 1", len(entries))
+	}
+
+	// A user who wrote `idle_scaling = false` planned an explicit false. For the
+	// apply to be consistent, the round-tripped value must also be false — not
+	// null. This assertion fails today: idle_scaling comes back null.
+	if entries[0].IdleScaling.IsNull() {
+		t.Errorf("idle_scaling round-tripped as null; want explicit false. " +
+			"A nil idle_scaling from the server must map to false so it correlates " +
+			"with a planned idle_scaling = false (otherwise apply fails with " +
+			"\"Provider produced inconsistent result after apply\").")
+	}
+	if !entries[0].IdleScaling.IsNull() && entries[0].IdleScaling.ValueBool() {
+		t.Errorf("idle_scaling = true; want false")
+	}
+}
